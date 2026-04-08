@@ -1,0 +1,19 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+
+[[mods]]
+modId="pressuremod"
+version="1.0.0"
+displayName="Pressure Mod"
+logoFile="icon.png"
+credits="NeimRessu"
+authors="NeimRessu"
+description="Adds water pressure mechanics. The deeper you go, the more pressure builds up."
+
+[[dependencies.pressuremod]]
+modId="forge"
+mandatory=true
+versionRange="[40,)"
+ordering="NONE"
+side="SERVER"
