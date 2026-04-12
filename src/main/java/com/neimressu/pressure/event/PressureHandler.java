@@ -2,17 +2,23 @@ package com.neimressu.pressure.event;
 
 import com.neimressu.pressure.config.PressureConfig;
 import com.neimressu.pressure.PressureMod;
+import com.neimressu.pressure.data.PressureModifier;
+import com.neimressu.pressure.data.ArmorProtectionData;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.registries.ForgeRegistries;
+import org.jetbrains.annotations.NotNull;
 
 import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class PressureHandler {
     private final Map<UUID, Double> currentPressureValue = new HashMap<>();
@@ -20,14 +26,19 @@ public class PressureHandler {
     private final Map<UUID, Integer> debugCooldown = new HashMap<>();
 
     @SubscribeEvent
-    public void onPlayerTick(TickEvent.PlayerTickEvent event) {
+    public void onPlayerTick(TickEvent.@NotNull PlayerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         if (event.player.level().isClientSide) return;
 
         Player player = event.player;
         UUID playerId = player.getUUID();
 
-        if (player.isCreative() || player.isSpectator()) {
+        if (player.isDeadOrDying() || player.isCreative() || player.isSpectator()) {
+            if (currentPressureValue.containsKey(playerId) || pressureDamageAccumulator.containsKey(playerId)) {
+                currentPressureValue.remove(playerId);
+                pressureDamageAccumulator.remove(playerId);
+                debugCooldown.remove(playerId);
+            }
             return;
         }
 
@@ -67,23 +78,8 @@ public class PressureHandler {
         double instantDeathThreshold = PressureConfig.SERVER_CONFIG.instantDeathPressureThreshold.get();
 
         if (instantDeathThreshold > 0 && pressureValue >= instantDeathThreshold && isInWater) {
-            boolean hasProtection = hasPressureProtection(player);
-
-            if (!hasProtection) {
-                if (player.level().getGameRules().getBoolean(PressureConfig.PRESSURE_DEBUG)) {
-                    player.displayClientMessage(
-                            net.minecraft.network.chat.Component.literal(
-                                    String.format("§c§lINSTANT DEATH! Pressure reached %.2f (threshold: %.2f)!",
-                                            pressureValue, instantDeathThreshold)), true);
-                }
-                player.hurt(player.damageSources().drown(), Float.MAX_VALUE);
-                return;
-            } else if (player.level().getGameRules().getBoolean(PressureConfig.PRESSURE_DEBUG)) {
-                player.displayClientMessage(
-                        net.minecraft.network.chat.Component.literal(
-                                String.format("§6Instant death prevented by armor! Pressure: %.2f (threshold: %.2f)",
-                                        pressureValue, instantDeathThreshold)), true);
-            }
+            player.hurt(player.damageSources().drown(), Float.MAX_VALUE);
+            return;
         }
 
         boolean debugMode = player.level().getGameRules().getBoolean(PressureConfig.PRESSURE_DEBUG);
@@ -142,7 +138,7 @@ public class PressureHandler {
             return;
         }
 
-        if (player.tickCount % 10 == 0 && pressureValue > 0.01) {
+        if (player.tickCount % 10 == 0 && pressureValue > 0.01 && !player.level().getGameRules().getBoolean(PressureConfig.PRESSURE_DEBUG)) {
             float progress = (float) (pressureValue / damageThreshold);
             String color = progress > 0.8f ? "§e" : "§a";
 
@@ -162,18 +158,24 @@ public class PressureHandler {
             pressureDamageAccumulator.remove(playerId);
             return;
         }
+        double protectionMaxPressure = getProtectionMaxPressure(player);
 
-        boolean hasProtection = hasPressureProtection(player);
-
-        if (hasProtection) {
-            if (pressureDamageAccumulator.containsKey(playerId)) {
-                pressureDamageAccumulator.remove(playerId);
-                if (debugMode) {
-                    player.displayClientMessage(
-                            net.minecraft.network.chat.Component.literal("§aPressure negated by armor!"), true);
+        if (protectionMaxPressure > 0) {
+            if (pressureValue <= protectionMaxPressure) {
+                if (pressureDamageAccumulator.containsKey(playerId)) {
+                    pressureDamageAccumulator.remove(playerId);
+                    if (debugMode) {
+                        player.displayClientMessage(
+                                net.minecraft.network.chat.Component.literal(
+                                        String.format("§aPressure %.2f/%.2f - Protected by armor!", pressureValue, protectionMaxPressure)), true);
+                    }
                 }
+                return;
+            } else if (debugMode) {
+                player.displayClientMessage(
+                        net.minecraft.network.chat.Component.literal(
+                                String.format("§cPressure %.2f exceeds armor limit %.2f! Taking damage...", pressureValue, protectionMaxPressure)), true);
             }
-            return;
         }
 
         double effectivePressure = pressureValue - damageThreshold;
@@ -209,52 +211,70 @@ public class PressureHandler {
         }
     }
 
-    private boolean hasPressureProtection(Player player) {
-        ItemStack helmet = player.getItemBySlot(EquipmentSlot.HEAD);
-        ItemStack chestplate = player.getItemBySlot(EquipmentSlot.CHEST);
-        ItemStack leggings = player.getItemBySlot(EquipmentSlot.LEGS);
-        ItemStack boots = player.getItemBySlot(EquipmentSlot.FEET);
 
-        String helmetId = getItemId(helmet);
-        String chestId = getItemId(chestplate);
-        String legsId = getItemId(leggings);
-        String bootsId = getItemId(boots);
+    private double getProtectionMaxPressure(Player player) {
+        double basePressure = 0.0;
+        AtomicReference<Double> totalAdditive = new AtomicReference<>(0.0);
+        AtomicReference<Double> totalMultiplier = new AtomicReference<>(1.0);
 
-        if (!helmetId.isEmpty() && PressureConfig.isItemProtected(helmetId)) return true;
-        if (!chestId.isEmpty() && PressureConfig.isItemProtected(chestId)) return true;
-        if (!legsId.isEmpty() && PressureConfig.isItemProtected(legsId)) return true;
-        if (!bootsId.isEmpty() && PressureConfig.isItemProtected(bootsId)) return true;
-
-        for (Set<String> fullSet : PressureConfig.getFullSetProtections()) {
-            if (fullSet.size() != 4) continue;
-
-            List<String> setList = new ArrayList<>(fullSet);
-            if (setList.size() >= 4) {
-                String requiredHelmet = setList.get(0);
-                String requiredChest = setList.get(1);
-                String requiredLegs = setList.get(2);
-                String requiredBoots = setList.get(3);
-
-                boolean helmetMatch = !helmet.isEmpty() && helmetId.equals(requiredHelmet);
-                boolean chestMatch = !chestplate.isEmpty() && chestId.equals(requiredChest);
-                boolean legsMatch = !leggings.isEmpty() && legsId.equals(requiredLegs);
-                boolean bootsMatch = !boots.isEmpty() && bootsId.equals(requiredBoots);
-
-                if (helmetMatch && chestMatch && legsMatch && bootsMatch) {
-                    return true;
+        Set<String> equippedArmorIds = new HashSet<>();
+        for (EquipmentSlot slot : EquipmentSlot.values()) {
+            if (slot.getType() == EquipmentSlot.Type.ARMOR) {
+                ItemStack stack = player.getItemBySlot(slot);
+                if (!stack.isEmpty()) {
+                    String itemId = getItemId(stack);
+                    equippedArmorIds.add(itemId);
+                    basePressure = Math.max(basePressure, ArmorProtectionData.getProtectionMaxPressure(itemId));
                 }
             }
         }
 
-        return false;
+        if (equippedArmorIds.size() == 4) {
+            double setPressure = ArmorProtectionData.getFullSetMaxPressure(equippedArmorIds);
+            if (setPressure > 0) {
+                basePressure = setPressure;
+                PressureMod.LOGGER.debug("Full set protection matched: {} -> {}", equippedArmorIds, setPressure);
+            }
+        }
+
+        player.getActiveEffects().forEach(effectInstance -> {
+            ResourceLocation effectId = ForgeRegistries.MOB_EFFECTS.getKey(effectInstance.getEffect());
+            if (effectId != null) {
+                PressureModifier modifier = ArmorProtectionData.getEffectModifier(effectId.toString());
+                if (modifier != null) {
+                    totalAdditive.updateAndGet(v -> new Double((double) (v + modifier.getAdd())));
+                    totalMultiplier.updateAndGet(v -> new Double((double) (v * modifier.getMultiply())));
+                }
+            }
+        });
+
+        player.getArmorSlots().forEach(itemStack -> {
+            EnchantmentHelper.getEnchantments(itemStack).forEach((enchantment, level) -> {
+                ResourceLocation enchId = ForgeRegistries.ENCHANTMENTS.getKey(enchantment);
+                if (enchId != null) {
+                    PressureModifier modifier = ArmorProtectionData.getEnchantmentModifierForLevel(enchId.toString(), level);
+                    if (modifier != null) {
+                        totalAdditive.updateAndGet(v -> new Double((double) (v + modifier.getAdd())));
+                        totalMultiplier.updateAndGet(v -> new Double((double) (v * modifier.getMultiply())));
+                    }
+                }
+            });
+        });
+        double finalPressure = (basePressure + totalAdditive.get()) * totalMultiplier.get();
+
+        return finalPressure;
     }
 
-    private String getItemId(ItemStack stack) {
+    private boolean hasPressureProtection(Player player) {
+        return getProtectionMaxPressure(player) > 0;
+    }
+
+    private @NotNull String getItemId(@NotNull ItemStack stack) {
         if (stack.isEmpty()) return "";
         return ForgeRegistries.ITEMS.getKey(stack.getItem()).toString();
     }
 
-    private boolean isPlayerInWater(Player player) {
+    private boolean isPlayerInWater(@NotNull Player player) {
         return player.isUnderWater();
     }
 

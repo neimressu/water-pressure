@@ -11,8 +11,8 @@ import org.apache.commons.lang3.tuple.Pair;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
-import java.util.HashSet;
+import java.util.Map;
+import java.util.HashMap;
 
 public class PressureConfig {
     public static final GameRules.Key<GameRules.IntegerValue> PRESSURE_DAMAGE_ENABLED =
@@ -28,8 +28,8 @@ public class PressureConfig {
         public final ForgeConfigSpec.DoubleValue baseDamagePerSecond;
         public final ForgeConfigSpec.DoubleValue damageThreshold;
         public final ForgeConfigSpec.DoubleValue instantDeathPressureThreshold;
-        public final ForgeConfigSpec.ConfigValue<List<? extends String>> singleProtectionItems;
-        public final ForgeConfigSpec.ConfigValue<List<? extends List<? extends String>>> fullSetProtections;
+        // public final ForgeConfigSpec.ConfigValue<List<? extends String>> singleProtectionItems;
+        // public final ForgeConfigSpec.ConfigValue<List<? extends String>> fullSetProtections;
 
         ServerConfig(ForgeConfigSpec.Builder builder) {
             builder.comment("Pressure Mod Configuration").push("pressure");
@@ -44,11 +44,11 @@ public class PressureConfig {
 
             pressureIncreaseRate = builder
                     .comment("How fast pressure increases when going deeper (per tick)")
-                    .defineInRange("pressureIncreaseRate", 0.05, 0.001, 1.0);
+                    .defineInRange("pressureIncreaseRate", 0.05, 0.001, 10.0);
 
             pressureDecreaseRate = builder
                     .comment("How fast pressure decreases when going shallower (per tick)")
-                    .defineInRange("pressureDecreaseRate", 0.03, 0.001, 1.0);
+                    .defineInRange("pressureDecreaseRate", 0.03, 0.001, 10.0);
 
             baseDamagePerSecond = builder
                     .comment("Base damage per second at pressure level 1.0 (1 heart = 2 damage)")
@@ -66,37 +66,62 @@ public class PressureConfig {
             builder.pop();
 
             builder.comment("Armor Protection Configuration").push("protection");
-
+            /*
             singleProtectionItems = builder
                     .comment(
-                            "Items that alone provide full pressure protection (single item is enough).",
-                            "Format: \"minecraft:item_name\"",
-                            "Examples: \"minecraft:turtle_helmet\", \"minecraft:iron_helmet\""
+                            "Items that provide pressure protection with a maximum pressure limit.",
+                            "Format: \"minecraft:item_name:maxPressure\"",
+                            "Examples:",
+                            "  \"minecraft:turtle_helmet:3.0\" - Protects up to pressure 3.0",
+                            "  \"minecraft:iron_helmet:2.0\" - Protects up to pressure 2.0",
+                            "  \"minecraft:netherite_chestplate:100.0\" - Protects up to pressure 100.0",
+                            "If pressure exceeds maxPressure, protection is bypassed and player takes damage."
                     )
                     .defineList("singleProtectionItems",
                             List.of(),
-                            obj -> obj instanceof String && ((String)obj).contains(":"));
+                            obj -> obj instanceof String && ((String)obj).split(":").length >= 3);
 
             fullSetProtections = builder
                     .comment(
-                            "Full armor sets that provide pressure protection when ALL pieces are worn.",
-                            "Each set is a list of exactly 4 items (helmet, chestplate, leggings, boots).",
-                            "If any piece is missing or different, protection is NOT granted.",
-                            "Format: [\"minecraft:item_helmet\", \"minecraft:item_chestplate\", \"minecraft:item_leggings\", \"minecraft:item_boots\"]"
+                            "Full armor sets that provide pressure protection with a maximum pressure limit.",
+                            "Format: \"helmet,chestplate,leggings,boots|protectionValue\"",
+                            "Examples:",
+                            "  \"minecraft:diamond_helmet,minecraft:diamond_chestplate,minecraft:diamond_leggings,minecraft:diamond_boots|5.0\"",
+                            "  \"minecraft:netherite_helmet,minecraft:netherite_chestplate,minecraft:netherite_leggings,minecraft:netherite_boots|40.0\"",
+                            "All 4 pieces must be worn for protection to apply.",
+                            "If pressure exceeds maxPressure, protection is bypassed and player takes damage."
                     )
                     .defineList("fullSetProtections",
-                            List.of(
-                            ),
+                            List.of(),
                             obj -> {
-                                if (!(obj instanceof List)) return false;
-                                List<?> list = (List<?>) obj;
-                                if (list.size() != 4) return false;
-                                for (Object item : list) {
-                                    if (!(item instanceof String) || !((String)item).contains(":")) return false;
+                                if (!(obj instanceof String str)) {
+                                    return false;
                                 }
-                                return true;
+                                String[] parts = str.split("\\|");
+                                if (parts.length != 2) {
+                                    PressureMod.LOGGER.debug("Wrong format (should be 'items|value'): {}", str);
+                                    return false;
+                                }
+                                String[] items = parts[0].split(",");
+                                if (items.length != 4) {
+                                    PressureMod.LOGGER.debug("Should have exactly 4 items: {}", str);
+                                    return false;
+                                }
+                                for (String item : items) {
+                                    if (!item.contains(":")) {
+                                        PressureMod.LOGGER.debug("Invalid item format: {}", item);
+                                        return false;
+                                    }
+                                }
+                                try {
+                                    Double.parseDouble(parts[1]);
+                                    return true;
+                                } catch (NumberFormatException e) {
+                                    PressureMod.LOGGER.debug("Invalid number: {}", parts[1]);
+                                    return false;
+                                }
                             });
-
+            */
             builder.pop();
         }
     }
@@ -104,8 +129,8 @@ public class PressureConfig {
     public static final ServerConfig SERVER_CONFIG;
     private static final ForgeConfigSpec serverSpec;
 
-    private static Set<String> cachedSingleItems = null;
-    private static List<Set<String>> cachedFullSets = null;
+    private static Map<String, Double> cachedSingleProtection = null;
+    private static Map<List<String>, Double> cachedFullSetProtection = null;
 
     static {
         final Pair<ServerConfig, ForgeConfigSpec> specPair = new ForgeConfigSpec.Builder().configure(ServerConfig::new);
@@ -124,37 +149,83 @@ public class PressureConfig {
     }
 
     public static void clearCache() {
-        cachedSingleItems = null;
-        cachedFullSets = null;
+        cachedSingleProtection = null;
+        cachedFullSetProtection = null;
     }
-
-    public static Set<String> getSingleProtectionItems() {
-        if (cachedSingleItems == null) {
-            cachedSingleItems = new HashSet<>();
+    /*
+    public static Map<String, Double> getSingleProtection() {
+        if (cachedSingleProtection == null) {
+            cachedSingleProtection = new HashMap<>();
             List<? extends String> items = SERVER_CONFIG.singleProtectionItems.get();
             if (items != null) {
-                cachedSingleItems.addAll(items);
-            }
-        }
-        return cachedSingleItems;
-    }
-
-    public static List<Set<String>> getFullSetProtections() {
-        if (cachedFullSets == null) {
-            cachedFullSets = new ArrayList<>();
-            List<? extends List<? extends String>> sets = SERVER_CONFIG.fullSetProtections.get();
-            if (sets != null) {
-                for (List<? extends String> set : sets) {
-                    if (set.size() == 4) {
-                        cachedFullSets.add(new HashSet<>(set));
+                for (String item : items) {
+                    String[] parts = item.split(":");
+                    if (parts.length >= 3) {
+                        String itemId = parts[0] + ":" + parts[1];
+                        try {
+                            double maxPressure = Double.parseDouble(parts[2]);
+                            cachedSingleProtection.put(itemId, maxPressure);
+                        } catch (NumberFormatException e) {
+                            PressureMod.LOGGER.warn("Invalid max pressure format for item: {}, error: {}", item, e.getMessage());
+                        }
                     }
                 }
             }
         }
-        return cachedFullSets;
+        return cachedSingleProtection;
     }
 
-    public static boolean isItemProtected(String itemId) {
-        return getSingleProtectionItems().contains(itemId);
+    public static Map<List<String>, Double> getFullSetProtection() {
+        if (cachedFullSetProtection == null) {
+            cachedFullSetProtection = new HashMap<>();
+            List<? extends String> sets = SERVER_CONFIG.fullSetProtections.get();
+
+            if (sets != null && !sets.isEmpty()) {
+                PressureMod.LOGGER.info("Loading {} full armor sets from config", sets.size());
+
+                for (String entry : sets) {
+                    try {
+                        String[] parts = entry.split("\\|");
+                        if (parts.length == 2) {
+                            String[] items = parts[0].split(",");
+                            if (items.length == 4) {
+                                List<String> armorSet = new ArrayList<>();
+                                armorSet.add(items[0]); // helmet
+                                armorSet.add(items[1]); // chestplate
+                                armorSet.add(items[2]); // leggings
+                                armorSet.add(items[3]); // boots
+
+                                double maxPressure = Double.parseDouble(parts[1]);
+                                cachedFullSetProtection.put(armorSet, maxPressure);
+                                PressureMod.LOGGER.info("✓ Loaded full set: {} -> {}", armorSet, maxPressure);
+                            }
+                        }
+                    } catch (Exception e) {
+                        PressureMod.LOGGER.error("Failed to parse full armor set: {}", entry, e);
+                    }
+                }
+            } else {
+                PressureMod.LOGGER.info("No full armor sets configured");
+            }
+        }
+        return cachedFullSetProtection;
     }
+
+    public static double getProtectionMaxPressure(String itemId) {
+        return getSingleProtection().getOrDefault(itemId, 0.0);
+    }
+
+    public static boolean hasSingleProtection(String itemId) {
+        return getSingleProtection().containsKey(itemId);
+    }
+
+    public static double getFullSetMaxPressure(List<String> armorSet) {
+        for (Map.Entry<List<String>, Double> entry : getFullSetProtection().entrySet()) {
+            if (entry.getKey().equals(armorSet)) {
+                return entry.getValue();
+            }
+        }
+        return 0.0;
+    }
+    */
 }

@@ -20,6 +20,8 @@ build
 # other
 eclipse
 run
+backup
+src/generated/resources/.cache
 
 # Files from Forge MDK
 forge*changelog.txt

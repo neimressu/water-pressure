@@ -1,0 +1,23 @@
+{
+  "effects": {
+    "minecraft:fatigue": {
+      "add": -2.0
+    },
+    "minecraft:water_breathing": {
+      "add": 5.0,
+      "multiply": 1.1
+    }
+  },
+  "enchantments": {
+    "minecraft:depth_strider": {
+      "multiply_per_level": 1.05
+    },
+    "minecraft:respiration": {
+      "add_per_level": 2.0
+    }
+  },
+  "full_sets": {},
+  "single_items": {
+    "minecraft:turtle_helmet": 3.0
+  }
+}
